@@ -61,6 +61,9 @@ export const AdminPanelPage: React.FC = () => {
   // A chapter can hold several videos (e.g. "Part 1", "Part 2", ...).
   const [chapVideos, setChapVideos] = useState<{ id: string; title: string; url: string; duration: string }[]>([]);
   const [manualVideoUrl, setManualVideoUrl] = useState('');
+  // Edit-chapter popup: a working copy (draft) of the chapter being edited.
+  const [chapterEdit, setChapterEdit] = useState<{ courseId: string; courseTitle: string; draft: Chapter } | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
   // When set, the popup adds videos/PDF to this EXISTING chapter instead of creating a new one.
   const [editingChapter, setEditingChapter] = useState<Chapter | null>(null);
   const [pdfTitle, setPdfTitle] = useState('');
@@ -134,6 +137,76 @@ export const AdminPanelPage: React.FC = () => {
     readVideoDuration(cleanUrl).then((duration) =>
       setChapVideos((prev) => prev.map((v) => (v.id === id ? { ...v, duration } : v)))
     );
+  };
+
+  const updateDraft = (fn: (d: Chapter) => Chapter) =>
+    setChapterEdit((prev) => (prev ? { ...prev, draft: fn(prev.draft) } : prev));
+
+  const moveDraftVideo = (index: number, dir: -1 | 1) =>
+    updateDraft((d) => {
+      const list = [...d.videos];
+      const j = index + dir;
+      if (j < 0 || j >= list.length) return d;
+      [list[index], list[j]] = [list[j], list[index]];
+      return { ...d, videos: list };
+    });
+
+  const saveChapterEdit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!chapterEdit || savingEdit) return;
+    if (!chapterEdit.draft.title.trim()) {
+      window.alert("Chapter title cannot be empty.");
+      return;
+    }
+    const latest = courses.find((c) => c.id === chapterEdit.courseId);
+    if (!latest || !(latest.chapters ?? []).some((c) => c.id === chapterEdit.draft.id)) {
+      window.alert("This chapter no longer exists. Please refresh the page.");
+      return;
+    }
+    const cleaned: Chapter = {
+      ...chapterEdit.draft,
+      title: chapterEdit.draft.title.trim(),
+      description: (chapterEdit.draft.description ?? "").trim(),
+      videos: chapterEdit.draft.videos.map((v, i) => ({
+        ...v,
+        title: v.title.trim() || `Part ${i + 1}`,
+        order: i + 1,
+      })),
+      pdfs: chapterEdit.draft.pdfs.map((p) => ({ ...p, title: p.title.trim() || "Course PDF Notes" })),
+    };
+    try {
+      setSavingEdit(true);
+      await updateCourse(latest.id, {
+        chapters: (latest.chapters ?? []).map((c) => (c.id === cleaned.id ? cleaned : c)),
+      });
+      setChapterEdit(null);
+    } catch (error) {
+      console.error("Failed to update chapter:", error);
+      window.alert(`Failed to save changes: ${error instanceof Error ? error.message : "Please try again."}`);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const deleteChapter = async () => {
+    if (!chapterEdit || savingEdit) return;
+    const { draft } = chapterEdit;
+    const ok = window.confirm(
+      `Delete the chapter "${draft.title}" with ${draft.videos.length} video(s) and ${draft.pdfs.length} PDF(s)? This cannot be undone.`
+    );
+    if (!ok) return;
+    const latest = courses.find((c) => c.id === chapterEdit.courseId);
+    if (!latest) return;
+    try {
+      setSavingEdit(true);
+      await updateCourse(latest.id, { chapters: (latest.chapters ?? []).filter((c) => c.id !== draft.id) });
+      setChapterEdit(null);
+    } catch (error) {
+      console.error("Failed to delete chapter:", error);
+      window.alert(`Failed to delete chapter: ${error instanceof Error ? error.message : "Please try again."}`);
+    } finally {
+      setSavingEdit(false);
+    }
   };
 
   const closeChapterModal = () => {
@@ -357,16 +430,36 @@ export const AdminPanelPage: React.FC = () => {
                         <span className="truncate">
                           • {ch.title} ({ch.videos?.length ?? 0} Vids, {ch.pdfs?.length ?? 0} PDFs)
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setEditingChapter(ch);
-                            setSelectedCourseForChapter(course);
-                          }}
-                          className="shrink-0 px-2 py-0.5 text-[10px] font-bold text-blue-600 border border-blue-200 rounded-lg hover:bg-blue-50 dark:hover:bg-slate-800"
-                        >
-                          + Videos/PDF
-                        </button>
+                        <span className="shrink-0 flex gap-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingChapter(ch);
+                              setSelectedCourseForChapter(course);
+                            }}
+                            className="px-2 py-0.5 text-[10px] font-bold text-blue-600 border border-blue-200 rounded-lg hover:bg-blue-50 dark:hover:bg-slate-800"
+                          >
+                            + Videos/PDF
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setChapterEdit({
+                                courseId: course.id,
+                                courseTitle: course.title,
+                                draft: {
+                                  ...ch,
+                                  description: ch.description ?? "",
+                                  videos: [...(ch.videos ?? [])],
+                                  pdfs: [...(ch.pdfs ?? [])],
+                                },
+                              })
+                            }
+                            className="px-2 py-0.5 text-[10px] font-bold text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-600 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+                          >
+                            Edit
+                          </button>
+                        </span>
                       </li>
                     ))}
                   </ul>
@@ -769,6 +862,190 @@ export const AdminPanelPage: React.FC = () => {
                 >
                   {savingChapter ? "Saving..." : editingChapter ? "Save to Chapter" : "Add Chapter"}
                 </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Chapter Modal */}
+      {chapterEdit && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex overflow-y-auto p-4">
+          <div className="m-auto bg-white dark:bg-slate-900 rounded-3xl p-6 max-w-2xl w-full space-y-4 border border-slate-200 dark:border-slate-700">
+            <h3 className="font-bold text-slate-900 dark:text-white text-base">
+              Edit chapter — {chapterEdit.courseTitle}
+            </h3>
+
+            <form onSubmit={saveChapterEdit} className="space-y-4 text-xs">
+              <div>
+                <label className="font-bold">Chapter Title *</label>
+                <input
+                  type="text"
+                  required
+                  value={chapterEdit.draft.title}
+                  onChange={(e) => updateDraft((d) => ({ ...d, title: e.target.value }))}
+                  className="w-full p-2 border rounded-xl dark:bg-slate-800 dark:text-white"
+                />
+              </div>
+
+              <div>
+                <label className="font-bold">Description (Optional)</label>
+                <textarea
+                  rows={2}
+                  value={chapterEdit.draft.description ?? ""}
+                  onChange={(e) => updateDraft((d) => ({ ...d, description: e.target.value }))}
+                  className="w-full p-2 border rounded-xl dark:bg-slate-800 dark:text-white"
+                />
+              </div>
+
+              <div className="space-y-2">
+                <p className="font-bold">Videos ({chapterEdit.draft.videos.length})</p>
+                {chapterEdit.draft.videos.length === 0 && (
+                  <p className="text-slate-500">No videos in this chapter.</p>
+                )}
+                {chapterEdit.draft.videos.map((v, i) => (
+                  <div
+                    key={v.id}
+                    className="p-2 border rounded-xl bg-slate-50 dark:bg-slate-800 space-y-1.5"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="text-slate-500 w-5 text-center">{i + 1}</span>
+                      <input
+                        type="text"
+                        value={v.title}
+                        onChange={(e) =>
+                          updateDraft((d) => ({
+                            ...d,
+                            videos: d.videos.map((x) => (x.id === v.id ? { ...x, title: e.target.value } : x)),
+                          }))
+                        }
+                        className="flex-1 min-w-0 p-1.5 border rounded-lg dark:bg-slate-900 dark:text-white"
+                      />
+                      <input
+                        type="text"
+                        value={v.duration}
+                        onChange={(e) =>
+                          updateDraft((d) => ({
+                            ...d,
+                            videos: d.videos.map((x) => (x.id === v.id ? { ...x, duration: e.target.value } : x)),
+                          }))
+                        }
+                        aria-label="Duration"
+                        className="w-16 p-1.5 border rounded-lg text-center dark:bg-slate-900 dark:text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => moveDraftVideo(i, -1)}
+                        disabled={i === 0}
+                        className="px-1.5 py-1 font-bold disabled:opacity-30"
+                        aria-label="Move up"
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => moveDraftVideo(i, 1)}
+                        disabled={i === chapterEdit.draft.videos.length - 1}
+                        className="px-1.5 py-1 font-bold disabled:opacity-30"
+                        aria-label="Move down"
+                      >
+                        ↓
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateDraft((d) => ({ ...d, videos: d.videos.filter((x) => x.id !== v.id) }))
+                        }
+                        className="px-1.5 py-1 text-red-600 font-bold"
+                        aria-label="Remove video"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pl-7">
+                      <span className="truncate text-[10px] text-slate-400">{v.videoUrl}</span>
+                      <label className="shrink-0 flex items-center gap-1 text-slate-600 dark:text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(v.isFreePreview)}
+                          onChange={(e) =>
+                            updateDraft((d) => ({
+                              ...d,
+                              videos: d.videos.map((x) =>
+                                x.id === v.id ? { ...x, isFreePreview: e.target.checked } : x
+                              ),
+                            }))
+                          }
+                        />
+                        Free preview
+                      </label>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="space-y-2">
+                <p className="font-bold">PDF Notes ({chapterEdit.draft.pdfs.length})</p>
+                {chapterEdit.draft.pdfs.length === 0 && (
+                  <p className="text-slate-500">No PDFs in this chapter.</p>
+                )}
+                {chapterEdit.draft.pdfs.map((pdf) => (
+                  <div
+                    key={pdf.id}
+                    className="flex items-center gap-2 p-2 border rounded-xl bg-slate-50 dark:bg-slate-800"
+                  >
+                    <input
+                      type="text"
+                      value={pdf.title}
+                      onChange={(e) =>
+                        updateDraft((d) => ({
+                          ...d,
+                          pdfs: d.pdfs.map((x) => (x.id === pdf.id ? { ...x, title: e.target.value } : x)),
+                        }))
+                      }
+                      className="flex-1 min-w-0 p-1.5 border rounded-lg dark:bg-slate-900 dark:text-white"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => updateDraft((d) => ({ ...d, pdfs: d.pdfs.filter((x) => x.id !== pdf.id) }))}
+                      className="px-1.5 py-1 text-red-600 font-bold"
+                      aria-label="Remove PDF"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              <p className="text-[10px] text-slate-500">
+                Removing a video or PDF here only detaches it from the course. The file stays in Cloudinary.
+              </p>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={deleteChapter}
+                  disabled={savingEdit}
+                  className="px-3 py-2 text-red-600 border border-red-200 font-bold rounded-xl disabled:opacity-50"
+                >
+                  Delete chapter
+                </button>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setChapterEdit(null)}
+                    className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-xl"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingEdit}
+                    className="px-5 py-2 bg-blue-600 text-white font-bold rounded-xl disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    {savingEdit ? "Saving..." : "Save changes"}
+                  </button>
+                </div>
               </div>
             </form>
           </div>
