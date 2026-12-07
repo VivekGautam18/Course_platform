@@ -31,6 +31,7 @@ export const AdminPanelPage: React.FC = () => {
     addCourse,
     deleteCourse,
     addChapterToCourse,
+    updateCourse,
     updateMentorshipPrice,
     updateStrategySessionPrice,
     deleteTestimonial,
@@ -57,9 +58,11 @@ export const AdminPanelPage: React.FC = () => {
   const [selectedCourseForChapter, setSelectedCourseForChapter] = useState<Course | null>(null);
   const [chapTitle, setChapTitle] = useState('');
   const [chapDesc, setChapDesc] = useState('');
-  const [vidTitle, setVidTitle] = useState('');
-  const [vidUrl, setVidUrl] = useState('');
-  const [vidDuration, setVidDuration] = useState('30:00');
+  // A chapter can hold several videos (e.g. "Part 1", "Part 2", ...).
+  const [chapVideos, setChapVideos] = useState<{ id: string; title: string; url: string; duration: string }[]>([]);
+  const [manualVideoUrl, setManualVideoUrl] = useState('');
+  // When set, the popup adds videos/PDF to this EXISTING chapter instead of creating a new one.
+  const [editingChapter, setEditingChapter] = useState<Chapter | null>(null);
   const [pdfTitle, setPdfTitle] = useState('');
   const [pdfUrl, setPdfUrl] = useState('');
   const [savingChapter, setSavingChapter] = useState(false);
@@ -95,7 +98,58 @@ export const AdminPanelPage: React.FC = () => {
     resetCourseForm();
   };
 
-  const handleAddChapter = async () => {
+  // Reads the real length of a video so students see the correct duration.
+  const readVideoDuration = (url: string) =>
+    new Promise<string>((resolve) => {
+      const el = document.createElement('video');
+      const done = (value: string) => {
+        el.removeAttribute('src');
+        resolve(value);
+      };
+      const timer = window.setTimeout(() => done('00:00'), 10000);
+      el.preload = 'metadata';
+      el.onloadedmetadata = () => {
+        window.clearTimeout(timer);
+        const total = Math.round(el.duration || 0);
+        const h = Math.floor(total / 3600);
+        const m = Math.floor((total % 3600) / 60);
+        const sec = String(total % 60).padStart(2, '0');
+        done(h > 0 ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${String(m).padStart(2, '0')}:${sec}`);
+      };
+      el.onerror = () => {
+        window.clearTimeout(timer);
+        done('00:00');
+      };
+      el.src = url;
+    });
+
+  const addVideoToChapter = (url: string) => {
+    const cleanUrl = url.trim();
+    if (!cleanUrl) return;
+    const id = `vid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    setChapVideos((prev) => [
+      ...prev,
+      { id, title: `Part ${prev.length + 1}`, url: cleanUrl, duration: '00:00' },
+    ]);
+    readVideoDuration(cleanUrl).then((duration) =>
+      setChapVideos((prev) => prev.map((v) => (v.id === id ? { ...v, duration } : v)))
+    );
+  };
+
+  const closeChapterModal = () => {
+    setSelectedCourseForChapter(null);
+    setEditingChapter(null);
+    setChapTitle("");
+    setChapDesc("");
+    setChapVideos([]);
+    setManualVideoUrl("");
+    setPdfTitle("");
+    setPdfUrl("");
+  };
+
+  const handleAddChapter = async (e?: React.FormEvent) => {
+    // Without this the browser reloads the page on submit and the chapter is never saved.
+    e?.preventDefault();
     if (savingChapter) return;
 
     if (!selectedCourseForChapter) {
@@ -103,12 +157,12 @@ export const AdminPanelPage: React.FC = () => {
       return;
     }
 
-    if (!chapTitle.trim()) {
+    if (!editingChapter && !chapTitle.trim()) {
       window.alert("Please enter a chapter title.");
       return;
     }
 
-    const hasVideo = Boolean(vidUrl.trim());
+    const hasVideo = chapVideos.length > 0;
     const hasPdf = Boolean(pdfUrl.trim());
 
     if (!hasVideo && !hasPdf) {
@@ -117,56 +171,58 @@ export const AdminPanelPage: React.FC = () => {
     }
 
     const now = Date.now();
+    const startOrder = editingChapter?.videos?.length ?? 0;
 
-    const newChapter: Omit<Chapter, "id"> = {
-      title: chapTitle.trim(),
-      description: chapDesc.trim(),
+    const newVideos = chapVideos.map((v, i) => ({
+      id: v.id,
+      title: v.title.trim() || `Part ${startOrder + i + 1}`,
+      duration: v.duration || "00:00",
+      videoUrl: v.url,
+      order: startOrder + i + 1,
+    }));
 
-      videos: hasVideo
-        ? [
-            {
-              id: `vid_${now}`,
-              title: vidTitle.trim() || "Video Lesson",
-              duration: vidDuration || "00:00",
-              videoUrl: vidUrl.trim(),
-              order: 1,
-            },
-          ]
-        : [],
-
-      pdfs: hasPdf
-        ? [
-            {
-              id: `pdf_${now}`,
-              title: pdfTitle.trim() || "Course PDF Notes",
-              type: "notes",
-              fileUrl: pdfUrl.trim(),
-            },
-          ]
-        : [],
-    };
+    const newPdfs = hasPdf
+      ? [
+          {
+            id: `pdf_${now}`,
+            title: pdfTitle.trim() || "Course PDF Notes",
+            type: "notes" as const,
+            fileUrl: pdfUrl.trim(),
+          },
+        ]
+      : [];
 
     try {
       setSavingChapter(true);
 
-      await addChapterToCourse(
-        selectedCourseForChapter.id,
-        newChapter
-      );
+      if (editingChapter) {
+        // Add to an existing chapter: rewrite the chapters list with this chapter extended.
+        const latest = courses.find((c) => c.id === selectedCourseForChapter.id) ?? selectedCourseForChapter;
+        const chapters = (latest.chapters ?? []).map((c) =>
+          c.id === editingChapter.id
+            ? { ...c, videos: [...(c.videos ?? []), ...newVideos], pdfs: [...(c.pdfs ?? []), ...newPdfs] }
+            : c
+        );
+        await updateCourse(latest.id, { chapters });
+        closeChapterModal();
+        window.alert(`Added ${newVideos.length} video(s)${hasPdf ? " + PDF" : ""} to the chapter!`);
+        return;
+      }
 
-      setChapTitle("");
-      setChapDesc("");
-      setVidTitle("");
-      setVidUrl("");
-      setVidDuration("30:00");
-      setPdfTitle("");
-      setPdfUrl("");
-      setSelectedCourseForChapter(null);
+      const newChapter: Omit<Chapter, "id"> = {
+        title: chapTitle.trim(),
+        description: chapDesc.trim(),
+        videos: newVideos,
+        pdfs: newPdfs,
+      };
+
+      await addChapterToCourse(selectedCourseForChapter.id, newChapter);
+      closeChapterModal();
 
       if (hasVideo && hasPdf) {
-        window.alert("Video + PDF + Chapter saved successfully!");
+        window.alert(`${newVideos.length} video(s) + PDF + Chapter saved successfully!`);
       } else if (hasVideo) {
-        window.alert("Video + Chapter saved successfully!");
+        window.alert(`${newVideos.length} video(s) + Chapter saved successfully!`);
       } else {
         window.alert("PDF + Chapter saved successfully!");
       }
@@ -295,10 +351,22 @@ export const AdminPanelPage: React.FC = () => {
                     Chapters ({course.chapters?.length ?? 0}):
                   </p>
 
-                  <ul className="list-disc list-inside text-slate-500">
+                  <ul className="space-y-1.5 text-slate-500">
                     {(course.chapters ?? []).map((ch) => (
-                      <li key={ch.id} className="truncate">
-                        {ch.title} ({ch.videos?.length ?? 0} Vids, {ch.pdfs?.length ?? 0} PDFs)
+                      <li key={ch.id} className="flex items-center justify-between gap-2">
+                        <span className="truncate">
+                          • {ch.title} ({ch.videos?.length ?? 0} Vids, {ch.pdfs?.length ?? 0} PDFs)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingChapter(ch);
+                            setSelectedCourseForChapter(course);
+                          }}
+                          className="shrink-0 px-2 py-0.5 text-[10px] font-bold text-blue-600 border border-blue-200 rounded-lg hover:bg-blue-50 dark:hover:bg-slate-800"
+                        >
+                          + Videos/PDF
+                        </button>
                       </li>
                     ))}
                   </ul>
@@ -307,7 +375,10 @@ export const AdminPanelPage: React.FC = () => {
 
               <div className="pt-4 border-t border-slate-100 dark:border-slate-700 flex items-center justify-between">
                 <button
-                  onClick={() => setSelectedCourseForChapter(course)}
+                  onClick={() => {
+                    setEditingChapter(null);
+                    setSelectedCourseForChapter(course);
+                  }}
                   className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl flex items-center gap-1.5"
                 >
                   <Plus className="w-3.5 h-3.5" />
@@ -463,8 +534,8 @@ export const AdminPanelPage: React.FC = () => {
 
       {/* CREATE COURSE MODAL */}
       {showAddCourseModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 max-w-lg w-full space-y-4 border border-slate-200 dark:border-slate-700">
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex overflow-y-auto p-4">
+          <div className="m-auto bg-white dark:bg-slate-900 rounded-3xl p-6 max-w-lg w-full space-y-4 border border-slate-200 dark:border-slate-700">
             <h3 className="font-bold text-slate-900 dark:text-white text-base">Create Fastrack Course</h3>
             <form onSubmit={handleCreateCourseSubmit} className="space-y-3 text-xs">
               <div>
@@ -585,57 +656,88 @@ export const AdminPanelPage: React.FC = () => {
 
       {/* ADD CHAPTER MODAL */}
       {selectedCourseForChapter && (
-        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-3xl p-6 max-w-lg w-full space-y-4 border border-slate-200 dark:border-slate-700">
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex overflow-y-auto p-4">
+          <div className="m-auto bg-white dark:bg-slate-900 rounded-3xl p-6 max-w-lg w-full space-y-4 border border-slate-200 dark:border-slate-700">
             <h3 className="font-bold text-slate-900 dark:text-white text-base">
-              Add Chapter to {selectedCourseForChapter.title}
+              {editingChapter
+                ? `Add to chapter "${editingChapter.title}" — ${selectedCourseForChapter.title}`
+                : `Add Chapter to ${selectedCourseForChapter.title}`}
             </h3>
             <form onSubmit={handleAddChapter} className="space-y-3 text-xs">
-              <div>
-                <label className="font-bold">Chapter Title *</label>
-                <input
-                  type="text"
-                  required
-                  value={chapTitle}
-                  onChange={(e) => setChapTitle(e.target.value)}
-                  placeholder="Chapter 2: GST Supply & ITC"
-                  className="w-full p-2 border rounded-xl dark:bg-slate-800 dark:text-white"
-                />
+              {!editingChapter && (
+                <div>
+                  <label className="font-bold">Chapter Title *</label>
+                  <input
+                    type="text"
+                    required
+                    value={chapTitle}
+                    onChange={(e) => setChapTitle(e.target.value)}
+                    placeholder="Chapter 2: GST Supply & ITC"
+                    className="w-full p-2 border rounded-xl dark:bg-slate-800 dark:text-white"
+                  />
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <label className="font-bold">Video Lessons (add one or many parts)</label>
+                <CloudinaryVideoUpload onUploadComplete={(url) => addVideoToChapter(url)} />
+
+                {chapVideos.length > 0 && (
+                  <ul className="space-y-2">
+                    {chapVideos.map((v, i) => (
+                      <li
+                        key={v.id}
+                        className="flex items-center gap-2 p-2 border rounded-xl bg-slate-50 dark:bg-slate-800"
+                      >
+                        <span className="text-slate-500 w-5 text-center">{i + 1}</span>
+                        <input
+                          type="text"
+                          value={v.title}
+                          onChange={(e) =>
+                            setChapVideos((prev) =>
+                              prev.map((x) => (x.id === v.id ? { ...x, title: e.target.value } : x))
+                            )
+                          }
+                          placeholder={`Part ${i + 1}`}
+                          className="flex-1 min-w-0 p-1.5 border rounded-lg dark:bg-slate-900 dark:text-white"
+                        />
+                        <span className="text-slate-500 shrink-0">{v.duration}</span>
+                        <button
+                          type="button"
+                          onClick={() => setChapVideos((prev) => prev.filter((x) => x.id !== v.id))}
+                          className="shrink-0 px-2 py-1 text-red-600 font-bold"
+                          aria-label="Remove video"
+                        >
+                          ✕
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                <div className="flex gap-2">
+                  <input
+                    type="url"
+                    value={manualVideoUrl}
+                    onChange={(e) => setManualVideoUrl(e.target.value)}
+                    placeholder="Or paste a video link (MP4 / Cloudinary URL)"
+                    className="flex-1 min-w-0 p-2 border rounded-xl dark:bg-slate-800 dark:text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      addVideoToChapter(manualVideoUrl);
+                      setManualVideoUrl("");
+                    }}
+                    className="px-3 py-2 bg-slate-900 dark:bg-slate-700 text-white font-bold rounded-xl"
+                  >
+                    Add
+                  </button>
+                </div>
               </div>
 
               <div>
-                <label className="font-bold">Video Lesson Title (Optional)</label>
-                <input
-                  type="text"
-                  value={vidTitle}
-                  onChange={(e) => setVidTitle(e.target.value)}
-                  placeholder="1. ITC Restrictions Rule 36(4)"
-                  className="w-full p-2 border rounded-xl dark:bg-slate-800 dark:text-white"
-                />
-              </div>
-
-              <div>
-                <label className="font-bold">Video URL (HTML5 / Google Storage / MP4)</label>
-                <CloudinaryVideoUpload
-                  onUploadComplete={(url) => {
-                    setVidUrl(url);
-                    if (!vidTitle.trim()) {
-                      setVidTitle("Video Lesson");
-                    }
-                  }}
-                />
-                <input
-                  type="url"
-                  value={vidUrl}
-                  onChange={(e) => setVidUrl(e.target.value)}
-                  className="w-full p-2 border rounded-xl dark:bg-slate-800 dark:text-white"
-                />
-              </div>
-
-              <div>
-                <p className="text-red-600 font-bold">
-                  PDF UPLOADER TEST
-                </p>
+                <p className="font-bold">Upload PDF Notes</p>
                 <CloudinaryPdfUpload
                   onUploadComplete={(url) => {
                     setPdfUrl(url);
@@ -655,7 +757,7 @@ export const AdminPanelPage: React.FC = () => {
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setSelectedCourseForChapter(null)}
+                  onClick={closeChapterModal}
                   className="px-4 py-2 bg-slate-100 rounded-xl"
                 >
                   Cancel
@@ -665,7 +767,7 @@ export const AdminPanelPage: React.FC = () => {
                   disabled={savingChapter}
                   className="px-5 py-2 bg-blue-600 text-white font-bold rounded-xl disabled:opacity-50 disabled:cursor-not-allowed"
                 >
-                  {savingChapter ? "Saving..." : "Add Chapter"}
+                  {savingChapter ? "Saving..." : editingChapter ? "Save to Chapter" : "Add Chapter"}
                 </button>
               </div>
             </form>
